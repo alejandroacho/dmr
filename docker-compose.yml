@@ -55,6 +55,8 @@ services:
       - SWAP_TIMEOUT_S=600
       - VRAM_POLL_INTERVAL_S=2.0
       - VRAM_SAFETY_MARGIN_MB=4096
+      # Default max_tokens when a client omits it (dsh never sends it).
+      - DEFAULT_MAX_TOKENS=65536
       - DOCKER_SOCKET=unix:///var/run/docker.sock
       - DOCKER_NETWORK=blackwell-gateway_blackwell_net
       - LONG_POLLING_ENABLED=true

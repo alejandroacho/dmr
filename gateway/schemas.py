@@ -5,6 +5,7 @@ Defines request/response structures for the 9 external agents.
 
 from __future__ import annotations
 
+import os
 import time
 from enum import Enum
 from typing import Any
@@ -105,7 +106,10 @@ class AgentRequest(BaseModel):
     tools: list[dict[str, Any]] | None = None
     tool_choice: str | dict | None = None
     temperature: float = 0.7
-    max_tokens: int = 4096
+    # Default when the client omits max_tokens. dsh and other agents do not send
+    # it; the old hard-coded 4096 truncated long reasoning generations mid-turn.
+    # Override with DEFAULT_MAX_TOKENS in docker-compose.yml / .env.
+    max_tokens: int = int(os.getenv("DEFAULT_MAX_TOKENS", "32768"))
     stream: bool = False
     # Common sampling parameters, declared so they are validated rather than
     # passed through blind.
