@@ -123,13 +123,13 @@ def test_dsv41_tells_start_sh_its_port():
 
 
 def test_profiles_admit_their_own_number_of_requests():
-    """DeepSeek runs 4 streams and queues 4 more itself; Qwen4's two
-    replicas run up to 16 each. The Gateway admits per active profile."""
+    """DeepSeek runs 4 streams at once; Qwen4's two replicas run up to 16
+    each. The Gateway admits per active profile."""
     from gateway.app import inference_queue
 
-    assert PROFILES["dsv41"].max_concurrent_requests == 8
+    assert PROFILES["dsv41"].max_concurrent_requests == 4
     assert PROFILES["qwen4"].max_concurrent_requests == 16
-    assert inference_queue.limit_for("dsv41") == 8
+    assert inference_queue.limit_for("dsv41") == 4
     assert inference_queue.limit_for("qwen4") == 16
 
 

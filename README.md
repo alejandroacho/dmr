@@ -527,11 +527,10 @@ Private — Alejandro Acho. All rights reserved.
 ## Inference concurrency and queue
 
 `POST /v1/chat/completions` admits up to `max_concurrent_requests` of the
-active profile concurrently (`gateway/config.py`: **8** for `dsv41`, **16** for
-`qwen4` across its two replicas), or `MAX_CONCURRENT_REQUESTS` for a profile
-without its own. Further requests wait in FIFO order before starting backend
-inference. DeepSeek itself runs 4 streams at once (its recipe's `PARALLEL`) and
-queues the rest inside TensorFold. A streaming
+active profile concurrently (`gateway/config.py`: **4** for `dsv41`, its
+recipe's `PARALLEL`; **16** for `qwen4` across its two replicas), or
+`MAX_CONCURRENT_REQUESTS` for a profile without its own. Further requests wait
+in FIFO order before starting backend inference. A streaming
 request keeps its slot until its stream finishes or the client disconnects;
 errors and cancellations also release the slot. Queue waiting is separate from
 the backend HTTP timeout (currently 300 seconds).

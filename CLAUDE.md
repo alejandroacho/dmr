@@ -47,7 +47,7 @@ The Gateway is a FastAPI middleware layer that routes requests from 9 external a
 
 ### Request flow
 
-1. **`gateway/app.py`** — Receives all requests; holds singleton instances of all subsystems. The app runs with a single uvicorn worker (shared in-memory state). Admission (`gateway/admission.py`) lets through `VRAMProfile.max_concurrent_requests` of the request's profile at once (dsv41 8, qwen4 16; `MAX_CONCURRENT_REQUESTS` otherwise). Profiles expose one label alias, `chat`; `code` was dropped on 2026-12-19.
+1. **`gateway/app.py`** — Receives all requests; holds singleton instances of all subsystems. The app runs with a single uvicorn worker (shared in-memory state). Admission (`gateway/admission.py`) lets through `VRAMProfile.max_concurrent_requests` of the request's profile at once (dsv41 4, its engine's own limit; qwen4 16; `MAX_CONCURRENT_REQUESTS` otherwise). Profiles expose one label alias, `chat`; `code` was dropped on 2026-12-19.
 2. **`gateway/router.py`** (`SmartRouter`) — Detects media type (text/image/video) from explicit fields, `tool_choice`, or prompt keywords. Selects the VRAM profile and target model.
 3. **`gateway/orchestrator.py`** (`ContainerOrchestrator`) — If the required profile differs from the active one, performs a container swap via the Docker SDK. Swap strategy is `pause/unpause` (fast, ~1-2s) for ≥512 GB RAM, otherwise `stop/start` (~3-5s).
 4. **`gateway/replicas.py`** (`ReplicaBalancer`) — When the target model has replicas (same name on several nodes), picks the `READY` one that serves the request; see *Replicas* below.

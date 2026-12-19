@@ -599,10 +599,10 @@ PROFILE_DSV41 = VRAMProfile(
     labels={"chat": DSV41_FLASH},
     # Sharded across two nodes; local NVML sees only half.
     skip_vram_check=True,
-    # The engine runs 4 streams at once (the recipe's PARALLEL) and queues
-    # the rest itself, so 4 of these 8 wait inside TensorFold rather than in
-    # the Gateway. All share one 1.5M-token KV pool (POOL_TOKENS).
-    max_concurrent_requests=8,
+    # The engine's own limit (the recipe's PARALLEL): 4 streams sharing one
+    # 1.5M-token KV pool (POOL_TOKENS). It queues the rest itself, so a
+    # higher value only moves the wait from the Gateway into TensorFold.
+    max_concurrent_requests=4,
 )
 
 PROFILE_QWEN4 = VRAMProfile(
