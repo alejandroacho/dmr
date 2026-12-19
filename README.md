@@ -252,7 +252,7 @@ Because the shipped catalog holds only `spark_cluster` models, tests that exerci
 | Method | Endpoint | Description |
 |---|---|---|
 | `POST` | `/v1/chat/completions` | OpenAI-compatible. Streaming supported. Swaps profile if the requested model belongs to another one. |
-| `GET` | `/v1/models` | Available models plus the active profile's label aliases (`chat`, `code`) |
+| `GET` | `/v1/models` | Available models plus the active profile's label alias (`chat`) |
 
 ### System status
 
@@ -273,6 +273,8 @@ Because the shipped catalog holds only `spark_cluster` models, tests that exerci
 | `POST` | `/admin/profile/{name}` | Switch profile (`deepseek`, `qwen35`, `qwen38`). Add `?force=true` to restart the active one. |
 | `POST` | `/admin/container/{name}/stop` | Stop a Docker-managed workload |
 | `POST` | `/admin/container/{name}/remove` | Remove a Docker-managed workload |
+| `GET` | `/admin/logs` | Read-only. The Docker containers of every node in `LOG_NODES` (running or not), each node read over SSH; a node that can't be reached comes with its `error` |
+| `GET` | `/admin/logs/{node}/{container}?tail=&since=&hide_probes=` | Read-only. The last `tail` lines (1-5000, default 300) of a container's `docker logs`, oldest first, as `{ts, text}` (`ts` in UTC with 9 decimals, colors stripped, lines cut at 4000 bytes). `since` (a `ts`): only newer lines. `hide_probes=true`: health checks and status polls dropped on the node first (`PROBE_PATTERN`), from the last million lines (~3.5 s) |
 
 - **Swagger UI:** [http://localhost:8000/docs](http://localhost:8000/docs)
 
@@ -379,6 +381,9 @@ loads that fit fine. Enabling the check would first require a per-node budget.
 | `MAX_QUEUE_SIZE` | `200` | Max requests queued during a swap |
 | `RETRY_AFTER_SECONDS` | `5` | `Retry-After` value for 503s |
 | `RAY_WATCHDOG_INTERVAL_S` | `30` | Seconds between backend health checks (0 disables) |
+| `REPLICA_RESTART_COOLDOWN_S` | `300` | Min seconds between background restarts of one down replica (a model served by several nodes under one name, e.g. `qwen4-35b`) while the others serve |
+| `LOG_NODES` | `head=<RAY_HEAD_HOST>,worker=<SPARK_WORKER_HOSTS>` | `name=host` pairs whose containers `/admin/logs` reads over SSH with `SPARK_SSH_KEY`. Compose sets the media node too (`media=192.168.1.86`); its `authorized_keys` must accept the Gateway's key |
+| `LOG_SSH_TIMEOUT_S` | `30` | Max seconds per SSH command of `/admin/logs` (docker gets 5 s less on the node, so a hung daemon is reported instead of leaving the command behind) |
 
 ---
 
@@ -482,6 +487,18 @@ docker exec vllm_node tail -f /tmp/vllm_deepseek-v4-flash_r0.log      # rank 0, 
 ssh 192.168.200.13 'docker exec vllm_node tail -f /tmp/vllm_deepseek-v4-flash_r1.log'
 ```
 
+### Reading any container's log over HTTP
+
+`gateway/node_logs.py` serves the containers' logs of every node (DGX Studio's cluster page shows them to its admins):
+
+```bash
+curl -s localhost:8000/admin/logs | python3 -m json.tool
+curl -s 'localhost:8000/admin/logs/worker/dsv41-1214-exl3-tf?tail=50'
+curl -s 'localhost:8000/admin/logs/head/blackwell-gateway?tail=100&hide_probes=true'
+```
+
+It only runs `docker ps -a`, `docker container inspect` and `docker logs` on the nodes, each under `timeout`, and at most 3 SSH sessions per node at a time. The access log keeps `/admin/logs` at DEBUG and uvicorn's leaves it out (`QuietLogReads`), so a viewer that follows a log doesn't fill the Gateway's own.
+
 ### Inspecting what actually runs
 
 ```bash
@@ -509,15 +526,19 @@ Private — Alejandro Acho. All rights reserved.
 
 ## Inference concurrency and queue
 
-`POST /v1/chat/completions` admits up to **5 requests** concurrently. Further
-requests wait in FIFO order before starting backend inference. A streaming
+`POST /v1/chat/completions` admits up to `max_concurrent_requests` of the
+active profile concurrently (`gateway/config.py`: **8** for `dsv41`, **16** for
+`qwen4` across its two replicas), or `MAX_CONCURRENT_REQUESTS` for a profile
+without its own. Further requests wait in FIFO order before starting backend
+inference. DeepSeek itself runs 4 streams at once (its recipe's `PARALLEL`) and
+queues the rest inside TensorFold. A streaming
 request keeps its slot until its stream finishes or the client disconnects;
 errors and cancellations also release the slot. Queue waiting is separate from
 the backend HTTP timeout (currently 300 seconds).
 
 | Environment variable | Default | Meaning |
 |---|---:|---|
-| `MAX_CONCURRENT_REQUESTS` | `5` | Global active request limit |
+| `MAX_CONCURRENT_REQUESTS` | `5` | Active request limit for profiles without `max_concurrent_requests` |
 | `INFERENCE_QUEUE_SIZE` | `200` | Maximum waiting requests |
 | `INFERENCE_QUEUE_TIMEOUT_S` | `600` | Maximum time waiting for admission |
 

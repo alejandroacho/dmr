@@ -42,17 +42,47 @@ class InferenceProxy:
         self._served_names: dict[str, str] = {}
 
     @staticmethod
+    def _rate(
+        completion_tokens: int,
+        elapsed_ms: float,
+        usage: dict[str, Any],
+        timing: dict[str, Any],
+    ) -> tuple[float, str, str]:
+        """Tokens/s for a completion log line: (rate, timing note, rate kind).
+
+        Prefers the backend's own split: TensorFold reports `prefill_s` and
+        `decode_s` (top-level `tensorfold`, or in the final stream chunk);
+        vLLM may put a TTFT in usage. Without either the rate is end-to-end —
+        queueing and prefill included — and is labelled so, or a 30k-token
+        prompt reads as a 2 tok/s "decode".
+        """
+        decode_s = timing.get("decode_s") or 0
+        if decode_s > 0:
+            note = (
+                f" | prefill={timing.get('prefill_s', 0):.1f}s"
+                f" decode={decode_s:.1f}s cached={timing.get('cached', 0)}"
+            )
+            return completion_tokens / decode_s, note, "decode"
+        ttft_ms = usage.get("time_to_first_token_ms", 0)
+        if ttft_ms:
+            decode_ms = elapsed_ms - ttft_ms
+            rate = completion_tokens / (decode_ms / 1000) if decode_ms > 0 else 0
+            return rate, f" | TTFT={ttft_ms:.0f}ms", "decode"
+        rate = completion_tokens / (elapsed_ms / 1000) if elapsed_ms > 0 else 0
+        return rate, "", "end-to-end"
+
+    @staticmethod
     def _default_resolve(name: str, engine: str) -> str:
         """Fallback resolver: head-node IP for exec engines, container name otherwise."""
         return RAY_HEAD_HOST if engine in EXEC_ENGINES else name
 
     def _backend_host(self, model: ModelDefinition) -> str:
         """Returns the hostname used to reach a model's HTTP backend."""
-        return self._resolve(model.container_name, model.engine)
+        return model.host or self._resolve(model.container_name, model.engine)
 
     async def startup(self) -> None:
         connector = aiohttp.TCPConnector(limit=100, limit_per_host=30)
-        timeout = aiohttp.ClientTimeout(total=300, connect=10)
+        timeout = aiohttp.ClientTimeout(total=1800, connect=10)
         self._session = aiohttp.ClientSession(
             connector=connector,
             timeout=timeout,
@@ -101,15 +131,17 @@ class InferenceProxy:
                     elapsed = (time.time() - start) * 1000
                     usage = result.get("usage") or {}
                     completion_tokens = usage.get("completion_tokens", 0)
-                    tps = completion_tokens / (elapsed / 1000) if elapsed > 0 else 0
+                    tps, note, kind = self._rate(
+                        completion_tokens, elapsed, usage, result.get("tensorfold") or {}
+                    )
                     logger.info(
-                        "Chat completion %.1fms — model=%s | "
-                        "prompt=%d | completion=%d | total=%d tokens | %.1f tok/s",
-                        elapsed, model.name,
+                        "Chat completion %.1fms%s — model=%s | "
+                        "prompt=%d | completion=%d | total=%d tokens | %.1f tok/s (%s)",
+                        elapsed, note, model.name,
                         usage.get("prompt_tokens", 0),
                         completion_tokens,
                         usage.get("total_tokens", 0),
-                        tps,
+                        tps, kind,
                     )
                     return result
             except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
@@ -163,6 +195,7 @@ class InferenceProxy:
             try:
                 stream_start = time.time()
                 last_usage: dict = {}
+                last_timing: dict = {}
 
                 async with self._session.post(url, json=payload) as resp:
                     if resp.status != 200:
@@ -181,6 +214,8 @@ class InferenceProxy:
                                         data = _json.loads(line[6:])
                                         if data.get("usage"):
                                             last_usage = data["usage"]
+                                        if data.get("tensorfold"):
+                                            last_timing = data["tensorfold"]
                             except Exception:
                                 pass
                         sent_any = True
@@ -189,19 +224,17 @@ class InferenceProxy:
                     elapsed = (time.time() - stream_start) * 1000
                     if last_usage:
                         completion_tokens = last_usage.get("completion_tokens", 0)
-                        # Use vLLM's TTFT if available to separate prefill from decode
-                        ttft_ms = last_usage.get("time_to_first_token_ms", 0)
-                        decode_ms = (elapsed - ttft_ms) if ttft_ms else elapsed
-                        tps = completion_tokens / (decode_ms / 1000) if decode_ms > 0 else 0
-                        ttft_info = f" | TTFT={ttft_ms:.0f}ms" if ttft_ms else ""
+                        tps, note, kind = self._rate(
+                            completion_tokens, elapsed, last_usage, last_timing
+                        )
                         logger.info(
                             "Stream completion %.1fms%s — model=%s | "
-                            "prompt=%d | completion=%d | total=%d tokens | %.1f tok/s (decode)",
-                            elapsed, ttft_info, current_model() or "-",
+                            "prompt=%d | completion=%d | total=%d tokens | %.1f tok/s (%s)",
+                            elapsed, note, current_model() or "-",
                             last_usage.get("prompt_tokens", 0),
                             completion_tokens,
                             last_usage.get("total_tokens", 0),
-                            tps,
+                            tps, kind,
                         )
                     else:
                         logger.info(

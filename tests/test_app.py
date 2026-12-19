@@ -15,6 +15,10 @@ from httpx import ASGITransport, AsyncClient
 
 from gateway.schemas import AgentRequest, ContainerState, MediaType, ProfileMode, VRAMReport
 
+# Several tests use qwen35/qwen38 as their Ray / spark_cluster profiles; both
+# are off in the shipped catalog, so they are registered for this module.
+pytestmark = pytest.mark.usefixtures("spark_cluster_catalog")
+
 
 # ──────────────────────────────────────────────────────
 #  Fixtures
@@ -96,7 +100,7 @@ class TestHealthEndpoint:
         FOCUS profiles without "focus" in their name reported as CREATIVE."""
         import gateway.app as app_module
 
-        app_module.orchestrator._active_profile = "deepseek"
+        app_module.orchestrator._active_profile = "qwen38"
         resp = await client.get("/health")
         assert resp.json()["active_profile"] == "focus"
 
@@ -272,7 +276,7 @@ class TestForwardedParams:
         from gateway.schemas import AgentRequest
 
         req = AgentRequest(
-            model="deepseek-v4-flash",
+            model="qwen3.8-flash-next",
             messages=[{"role": "user", "content": "hi"}],
             top_p=0.9,
             stop=["\n\n"],
@@ -337,18 +341,18 @@ class TestProfileStatus:
     ):
         """Regression: cluster models share the 'vllm_node' container, so
         mapping container states back to models kept only the last definition
-        and /status/profile reported qwen3.5 while deepseek was loaded."""
+        and /status/profile reported qwen3.8 while qwen3.5 was loaded."""
         import gateway.app as app_module
-        from gateway.config import DEEPSEEK_V4_FLASH
+        from gateway.config import QWEN35_122B_FP8
 
-        app_module.orchestrator._active_profile = "deepseek"
+        app_module.orchestrator._active_profile = "qwen35"
         app_module.orchestrator._container_states[
-            DEEPSEEK_V4_FLASH.container_name
+            QWEN35_122B_FP8.container_name
         ] = ContainerState.READY
 
         resp = await client.get("/status/profile")
         data = resp.json()
-        assert [m["name"] for m in data["models"]] == ["deepseek-v4-flash"]
+        assert [m["name"] for m in data["models"]] == ["qwen3.5-122b"]
 
     @pytest.mark.asyncio
     async def test_profile_status_reports_declared_mode_not_key_substring(
@@ -358,7 +362,7 @@ class TestProfileStatus:
         without "focus" in the key were reported as CREATIVE."""
         import gateway.app as app_module
 
-        app_module.orchestrator._active_profile = "deepseek"
+        app_module.orchestrator._active_profile = "qwen38"
         resp = await client.get("/status/profile")
         assert resp.json()["active_profile"] == "focus"
 
@@ -756,10 +760,16 @@ def test_profile_detail_reports_every_label_per_model():
     container-keyed label map collapsed them onto whichever label came last
     and every model was reported as "code". A model holding both roles must
     say so."""
-    from gateway.app import _build_profile_detail
-    from gateway.config import PROFILE_QWEN38
+    from dataclasses import replace
 
-    detail = _build_profile_detail("qwen38", PROFILE_QWEN38, is_active=True)
+    from gateway.app import _build_profile_detail
+    from gateway.config import PROFILE_QWEN38, QWEN38_FLASH_NEXT
+
+    # No profile defines "code" since 2026-12-19; keep the case covered.
+    profile = replace(PROFILE_QWEN38, labels={
+        "chat": QWEN38_FLASH_NEXT, "code": QWEN38_FLASH_NEXT,
+    })
+    detail = _build_profile_detail("qwen38", profile, is_active=True)
 
     assert len(detail.models) == 1
     assert detail.models[0].label == "chat, code"
@@ -772,7 +782,7 @@ async def test_sixth_inference_waits_until_backend_finishes(client, monkeypatch,
     from gateway.admission import AdmissionQueue
 
     monkeypatch.setattr(m, 'inference_queue', AdmissionQueue(5, 10, 2))
-    m.orchestrator._active_profile = 'deepseek'
+    m.orchestrator._active_profile = 'qwen38'
     m.orchestrator._container_states['vllm_node'] = ContainerState.READY
     finish = asyncio.Event()
     five_started = asyncio.Event()
@@ -795,7 +805,7 @@ async def test_sixth_inference_waits_until_backend_finishes(client, monkeypatch,
 
     monkeypatch.setattr(m, '_dispatch_to_backend', dispatch)
     tasks = [asyncio.create_task(client.post('/v1/chat/completions', json={
-        'model': 'deepseek-v4-flash', 'agent_id': str(i), 'stream': stream,
+        'model': 'qwen3.8-flash-next', 'agent_id': str(i), 'stream': stream,
         'messages': [{'role': 'user', 'content': 'hi'}],
     })) for i in range(6)]
     try:
@@ -825,11 +835,11 @@ async def test_backend_error_releases_admission(client, monkeypatch):
     import gateway.app as m
     from gateway.admission import AdmissionQueue
     monkeypatch.setattr(m, 'inference_queue', AdmissionQueue(1, 1, 1))
-    m.orchestrator._active_profile = 'deepseek'
+    m.orchestrator._active_profile = 'qwen38'
     m.orchestrator._container_states['vllm_node'] = ContainerState.READY
     monkeypatch.setattr(m, '_dispatch_to_backend', AsyncMock(side_effect=RuntimeError('failed')))
     response = await client.post('/v1/chat/completions', json={
-        'model': 'deepseek-v4-flash', 'messages': [{'role': 'user', 'content': 'hi'}],
+        'model': 'qwen3.8-flash-next', 'messages': [{'role': 'user', 'content': 'hi'}],
     })
     assert response.status_code == 502
     assert m.inference_queue.active == 0
@@ -838,7 +848,7 @@ async def test_backend_error_releases_admission(client, monkeypatch):
 @pytest.mark.asyncio
 async def test_matching_profile_still_waits_for_inflight_swap(client, monkeypatch):
     import gateway.app as m
-    m.orchestrator._active_profile = 'deepseek'
+    m.orchestrator._active_profile = 'qwen38'
     m.orchestrator._container_states['vllm_node'] = ContainerState.READY
     m.orchestrator._swap_in_progress = True
     finish = asyncio.Event()
@@ -851,7 +861,7 @@ async def test_matching_profile_still_waits_for_inflight_swap(client, monkeypatc
     monkeypatch.setattr(m, '_get_or_create_swap_task', create)
     monkeypatch.setattr(m, '_dispatch_to_backend', dispatch)
     request_task = asyncio.create_task(client.post('/v1/chat/completions', json={
-        'model': 'deepseek-v4-flash', 'messages': [{'role': 'user', 'content': 'hi'}],
+        'model': 'qwen3.8-flash-next', 'messages': [{'role': 'user', 'content': 'hi'}],
     }))
     try:
         async with asyncio.timeout(1):

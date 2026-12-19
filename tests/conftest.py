@@ -110,6 +110,29 @@ def _register_test_catalog():
 ) = _register_test_catalog()
 
 
+@pytest.fixture()
+def spark_cluster_catalog():
+    """Registers the spark_cluster models (qwen35, qwen38) for one test.
+
+    Both are off in the shipped catalog — their weights were deleted from the
+    nodes on 2026-11-29 — but the engine's code stays, and these tests drive it
+    through them.
+    """
+    from gateway.config import (
+        ALL_MODELS, PROFILES, PROFILE_QWEN35, PROFILE_QWEN38,
+        QWEN35_122B_FP8, QWEN38_FLASH_NEXT,
+    )
+
+    saved_models, saved_profiles = list(ALL_MODELS), dict(PROFILES)
+    ALL_MODELS.extend(m for m in (QWEN35_122B_FP8, QWEN38_FLASH_NEXT) if m not in ALL_MODELS)
+    PROFILES.setdefault("qwen35", PROFILE_QWEN35)
+    PROFILES.setdefault("qwen38", PROFILE_QWEN38)
+    yield
+    ALL_MODELS[:] = saved_models
+    PROFILES.clear()
+    PROFILES.update(saved_profiles)
+
+
 # ─── Patch docker.DockerClient BEFORE importing gateway modules ──
 
 @pytest.fixture(autouse=True)

@@ -15,7 +15,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -30,12 +30,13 @@ from gateway.config import (
     MAX_CONCURRENT_REQUESTS,
     INFERENCE_QUEUE_SIZE,
     INFERENCE_QUEUE_TIMEOUT_S,
+    DEFAULT_PROFILE,
     PROFILES,
-    PROFILE_DEEPSEEK,
     RETRY_AFTER_SECONDS,
 )
 
 RAY_WATCHDOG_INTERVAL_S: int = int(os.getenv("RAY_WATCHDOG_INTERVAL_S", "30"))
+from gateway import node_logs
 from gateway.backends import create_backend
 from gateway.admission import (
     AdmissionQueue, AdmittedStreamingResponse, QueueFull, until_disconnect,
@@ -43,6 +44,7 @@ from gateway.admission import (
 from gateway.identity import (
     RequestContextFilter,
     client_ip,
+    get_context,
     identify,
     new_request_context,
     set_agent,
@@ -50,6 +52,7 @@ from gateway.identity import (
 )
 from gateway.orchestrator import ContainerOrchestrator
 from gateway.proxy import InferenceProxy
+from gateway.replicas import ReplicaBalancer
 from gateway.request_buffer import (
     BufferOverflowError,
     RadixPrefixCache,
@@ -102,6 +105,18 @@ for _handler in logging.getLogger().handlers:
 logger = logging.getLogger("gateway.app")
 access_logger = logging.getLogger("gateway.access")
 
+
+class QuietLogReads(logging.Filter):
+    """Drops uvicorn's access line for /admin/logs (the access_log middleware explains why)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        # uvicorn.access args: (client_addr, method, full_path, http_version, status_code)
+        return not (isinstance(args, tuple) and len(args) > 2 and str(args[2]).startswith("/admin/logs"))
+
+
+logging.getLogger("uvicorn.access").addFilter(QuietLogReads())
+
 # ──────────────────── Singletons ───────────────────────
 
 vram_monitor = VRAMMonitor()
@@ -111,9 +126,17 @@ router_engine = SmartRouter()
 request_buffer = RequestBuffer()
 inference_queue = AdmissionQueue(
     MAX_CONCURRENT_REQUESTS, INFERENCE_QUEUE_SIZE, INFERENCE_QUEUE_TIMEOUT_S,
+    limits={key: p.max_concurrent_requests for key, p in PROFILES.items()
+            if p.max_concurrent_requests},
 )
 prefix_cache = RadixPrefixCache()
 inference_proxy = InferenceProxy(hostname_resolver=backend.resolve_hostname)
+replica_balancer = ReplicaBalancer()
+# Background restarts of a single failed replica, by container name, and when
+# each was last attempted.
+_replica_restarts: dict[str, asyncio.Task] = {}
+_replica_restart_at: dict[str, float] = {}
+REPLICA_RESTART_COOLDOWN_S: float = float(os.getenv("REPLICA_RESTART_COOLDOWN_S", "300"))
 
 _start_time: float = 0.0
 
@@ -139,8 +162,7 @@ async def lifespan(app: FastAPI):
         # No usable containers found — restore last known profile or fall back to default
         await orchestrator.cleanup_orphaned_containers()
         last_profile_key = ContainerOrchestrator.load_persisted_profile()
-        default_profile = PROFILES.get("deepseek", PROFILE_DEEPSEEK)
-        startup_profile = PROFILES.get(last_profile_key, default_profile) if last_profile_key else default_profile
+        startup_profile = PROFILES.get(last_profile_key, DEFAULT_PROFILE) if last_profile_key else DEFAULT_PROFILE
         if last_profile_key and last_profile_key in PROFILES:
             logger.info("Restoring last active profile: '%s'", last_profile_key)
         else:
@@ -309,7 +331,10 @@ async def access_log(request: Request, call_next):
 
     elapsed = (time.perf_counter() - started) * 1000
     # Health probes every few seconds would drown the log; keep them at DEBUG.
-    level = logging.DEBUG if request.url.path in _QUIET_PATHS else logging.INFO
+    # A log viewer following a container polls every few seconds: quiet too, or the
+    # Gateway's own log would fill with the requests that read it.
+    quiet = request.url.path in _QUIET_PATHS or request.url.path.startswith("/admin/logs")
+    level = logging.DEBUG if quiet else logging.INFO
     session = ctx.get("session")
     model = ctx.get("model")
     access_logger.log(
@@ -508,7 +533,7 @@ async def chat_completions(request: AgentRequest, http_request: Request):
                 "Retry-After": str(RETRY_AFTER_SECONDS),
             })
         waited_ms = (time.monotonic() - queued_at) * 1000
-        result = await _chat_completions(request, decision)
+        result = await _chat_completions(request, decision, lease)
         if hasattr(result, "headers"):
             result.headers["X-Queue-Wait-Ms"] = f"{waited_ms:.1f}"
         return result
@@ -524,7 +549,7 @@ async def chat_completions(request: AgentRequest, http_request: Request):
             lease.release()
 
 
-async def _chat_completions(request: AgentRequest, decision):
+async def _chat_completions(request: AgentRequest, decision, lease=None):
     """
     Unified endpoint compatible with OpenAI Chat Completions.
     The Gateway automatically detects whether the request is for text,
@@ -554,7 +579,13 @@ async def _chat_completions(request: AgentRequest, decision):
     if request.messages:
         prefix_cache.get_prefix_hash(request.messages)
 
-    # 3. Check if swap is needed
+    # 3. Check if swap is needed. A model with replicas is ready if any
+    # replica is: pick one of those first.
+    ctx = get_context()
+    affinity_key = f"{ctx.get('agent', '')}|{ctx.get('session', '')}"
+    decision.target_model = replica_balancer.pick(
+        decision.profile, decision.target_model, orchestrator.is_model_ready, affinity_key,
+    )
     current_profile = orchestrator.active_profile or ""
     target_key = orchestrator._registry_key(decision.profile)
     model_ready = orchestrator.is_model_ready(decision.target_model.container_name)
@@ -619,7 +650,24 @@ async def _chat_completions(request: AgentRequest, decision):
                 headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
             )
 
-    # 4. Proxy to inference backend
+    # 4. Proxy to inference backend, on a replica that is up now that any
+    # swap is over. One that is down gets restarted behind the others' backs.
+    replicas = replica_balancer.replicas(decision.profile, decision.target_model)
+    if len(replicas) > 1:
+        decision.target_model = replica_balancer.pick(
+            decision.profile, decision.target_model, orchestrator.is_model_ready, affinity_key,
+        )
+        if lease is not None:
+            lease.on_release.append(replica_balancer.acquire(decision.target_model))
+        logger.info(
+            "Replica '%s' on %s (in flight: %s).",
+            decision.target_model.container_name, decision.target_model.host,
+            ", ".join(f"{m.container_name}={replica_balancer.inflight(m)}" for m in replicas),
+        )
+        if not orchestrator.is_swapping:
+            for replica in replicas:
+                if not orchestrator.is_model_ready(replica.container_name):
+                    _schedule_replica_restart(replica)
     try:
         result = await _dispatch_to_backend(decision, request)
     except Exception as exc:
@@ -719,6 +767,31 @@ async def remove_container(container_name: str):
     return {"status": "removed", "container": container_name}
 
 
+# ──────────── Logs (read-only) ──────────────────────
+
+@app.get("/admin/logs", tags=["Administration"])
+async def log_sources():
+    """The Docker containers of every node (LOG_NODES), running or not, to read their logs."""
+    return {"nodes": await node_logs.list_sources()}
+
+
+@app.get("/admin/logs/{node}/{container_name}", tags=["Administration"])
+async def container_logs(
+    node: str,
+    container_name: str,
+    tail: int = Query(node_logs.DEFAULT_TAIL, ge=1, le=node_logs.MAX_TAIL),
+    since: str | None = Query(None, pattern=node_logs.SINCE_PATTERN),
+    hide_probes: bool = False,
+):
+    """The last `tail` lines of a container's log on a node, oldest first, each with its
+    UTC timestamp (`ts`). With `since` (a `ts` from an earlier answer), only newer lines;
+    with `hide_probes`, the last lines that aren't health checks or status polls."""
+    try:
+        return await node_logs.read_logs(node, container_name, tail, since, hide_probes)
+    except node_logs.LogsError as error:
+        raise HTTPException(status_code=error.status, detail=str(error)) from None
+
+
 # ──────────── Model Listing (OpenAI compat) ──────
 
 @app.get("/v1/models", tags=["Inference"])
@@ -731,6 +804,8 @@ async def list_models():
     """
     from gateway.config import ALL_MODELS
 
+    # Replicas share a name: list each model once.
+    unique = {m.name: m for m in ALL_MODELS}
     data = [
         {
             "id": m.name,
@@ -740,7 +815,7 @@ async def list_models():
             "vram_mb": m.vram_required_mb,
             "quantization": m.quantization,
         }
-        for m in ALL_MODELS
+        for m in unique.values()
     ]
 
     # Add label aliases from the active profile
@@ -797,6 +872,26 @@ def _get_or_create_swap_task(profile, target_key: str, force: bool = False) -> a
         _execute_swap_and_drain(profile, force=force)
     )
     return _active_swap_task
+
+
+def _schedule_replica_restart(model) -> None:
+    """Restarts one down replica in the background, at most once per cooldown.
+
+    The other replicas keep serving meanwhile. A replica that cannot start
+    (its node is down, its weights are gone) is retried only after
+    REPLICA_RESTART_COOLDOWN_S, not on every request that notices it.
+    """
+    name = model.container_name
+    task = _replica_restarts.get(name)
+    if task is not None and not task.done():
+        return
+    if orchestrator.container_states.get(name) == ContainerState.STARTING:
+        return
+    now = time.monotonic()
+    if now - _replica_restart_at.get(name, float("-inf")) < REPLICA_RESTART_COOLDOWN_S:
+        return
+    _replica_restart_at[name] = now
+    _replica_restarts[name] = asyncio.create_task(orchestrator.restart_replica(model))
 
 
 async def _execute_swap_and_drain(profile, force: bool = False) -> bool:

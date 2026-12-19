@@ -99,9 +99,9 @@ def set_agent(agent: str | None = None, session: str | None = None) -> None:
     if not agent:
         return
 
-    # A self-declared name is better evidence than the key fingerprint that
-    # was appended for want of anything better, so drop that suffix.
-    harness = str(ctx.get("harness", "")).split("~", 1)[0]
+    # A self-declared name is better evidence than a key fingerprint or a bare
+    # IP, so it replaces them rather than being appended to them.
+    harness = str(ctx.get("harness", ""))
     if not harness or harness == agent or harness.startswith(("ip:", "key:")):
         ctx["agent"] = agent
     else:
@@ -119,22 +119,14 @@ def _fingerprint(secret: str) -> str:
     return "key:" + hashlib.sha256(secret.encode()).hexdigest()[:8]
 
 
-def product_token(user_agent: str | None) -> str:
-    """The client's own name out of a User-Agent: "openclaw/1.4 (linux)" → "openclaw"."""
-    if not user_agent:
-        return ""
-    return user_agent.strip().split("/")[0].split()[0][:32] if user_agent.strip() else ""
-
-
 def identify(headers: Mapping[str, str], client_ip: str) -> str:
     """Derive a caller label from HTTP-level signals, best evidence first.
 
-    An unmapped API key is deliberately NOT the end of the search: agents that
-    share one key (the common case when the Gateway has no auth) would all
-    collapse into the same fingerprint. When the key is unknown but the client
-    names itself in its User-Agent, the product token wins — `openclaw` tells
-    you more than `key:2bad35cb`, and the fingerprint is still appended so two
-    clients of the same kind on different keys stay distinguishable.
+    An unmapped API key is labelled by its fingerprint alone. The User-Agent
+    used to be prefixed to it, but it names the HTTP library, not the agent
+    (OpenClaw shows up as `OpenAI`, the SDK it uses), so it read as the wrong
+    provider. It still appears as `ua=` on the access line. Clients sharing one
+    key share the label: name them with the header or AGENT_API_KEYS.
     """
     # 1. Explicit self-identification.
     explicit = headers.get(AGENT_ID_HEADER) or headers.get("x-agent-name")
@@ -152,9 +144,7 @@ def identify(headers: Mapping[str, str], client_ip: str) -> str:
         mapped = AGENT_API_KEYS.get(token)
         if mapped:
             return mapped
-        product = product_token(ua)
-        fingerprint = _fingerprint(token)
-        return f"{product}~{fingerprint[4:]}" if product else fingerprint
+        return _fingerprint(token)
 
     # 3. OpenRouter/OpenWebUI-style app label.
     title = headers.get("x-title")

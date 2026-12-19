@@ -9,8 +9,8 @@ from __future__ import annotations
 import logging
 
 from gateway.config import (
+    DEFAULT_PROFILE,
     PROFILES,
-    PROFILE_DEEPSEEK,
     VRAMProfile,
     ModelDefinition,
 )
@@ -106,7 +106,7 @@ class SmartRouter:
         if active_profile:
             return active_profile
 
-        return PROFILE_DEEPSEEK
+        return DEFAULT_PROFILE
 
     @staticmethod
     def _find_profile_for_model(requested: str) -> VRAMProfile | None:

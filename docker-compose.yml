@@ -81,6 +81,18 @@ services:
       - SPARK_SSH_USER=alejandroacho
       - SPARK_SSH_KEY=/ssh/id_spark
       - SPARK_MASTER_PORT=29501
+      # ── TensorFold models (engine=tensorfold) ──
+      # Recipe checkouts on the head; start.sh/stop.sh run there over SSH.
+      # Qwen4's is at the same path on every Spark: each replica runs its own.
+      - TENSORFOLD_DIR=/home/alejandroacho/GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold
+      - DSV41_TENSORFOLD_DIR=/home/alejandroacho/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+      - QWEN4_TENSORFOLD_DIR=/home/alejandroacho/Qwen4-35B-FP8-DGX-Spark
+      # ── Logs (GET /admin/logs) ──
+      # Nodes whose containers' logs the Gateway reads over SSH (SPARK_SSH_KEY,
+      # which reaches all three). Unset: the head and SPARK_WORKER_HOSTS.
+      - LOG_NODES=head=192.168.200.12,worker=192.168.200.13,media=192.168.1.86
+      # Profile loaded when nothing runs and none was persisted.
+      - DEFAULT_PROFILE=dsv41
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       # The GB10 has unified memory: NVML reports "Not Supported" for device

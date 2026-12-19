@@ -5,6 +5,11 @@
 #  el peer y el rol. Un directorio, dos nodos — copias editadas a mano acabarían
 #  divergiendo justo en lo que importa.
 #
+#  Un nodo fuera del cluster (el de medios) se declara a propósito, sin peer ni
+#  vllm-cluster:  sudo env NODE_ROLE=standalone bash install.sh
+#  Es explícito para que un nodo del cluster con la interfaz caída no se
+#  instale como independiente sin que nadie se entere.
+#
 #  Idempotente: se puede ejecutar las veces que haga falta.
 # ─────────────────────────────────────────────────────────────
 set -euo pipefail
@@ -19,18 +24,26 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 # ── Identificar el nodo ──────────────────────────────────────
-LOCAL_IP="$(ip -o -4 addr show dev "$CLUSTER_IFACE" 2>/dev/null \
-            | awk '{print $4}' | cut -d/ -f1 | head -1 || true)"
-case "$LOCAL_IP" in
-    192.168.200.12) PEER_IP=192.168.200.13; ROLE=head ;;
-    192.168.200.13) PEER_IP=192.168.200.12; ROLE=worker ;;
-    *)
-        echo "ERROR: no reconozco este nodo." >&2
-        echo "  $CLUSTER_IFACE tiene '${LOCAL_IP:-nada}'; se esperaba .12 (head) o .13 (worker)." >&2
-        echo "  Si la interfaz del cluster es otra: CLUSTER_IFACE=xxx sudo bash $0" >&2
-        exit 1 ;;
-esac
-echo "==> Nodo detectado: $LOCAL_IP ($ROLE) | peer $PEER_IP vía $CLUSTER_IFACE"
+if [[ "${NODE_ROLE:-}" == standalone ]]; then
+    # Sin peer: node_forensics deja vacías las columnas peer_* en vez de
+    # apuntar a una IP del cluster que este nodo no alcanza.
+    PEER_IP=""; ROLE=standalone; CLUSTER_IFACE=""
+    echo "==> Nodo independiente (NODE_ROLE=standalone): sin peer ni cluster"
+else
+    LOCAL_IP="$(ip -o -4 addr show dev "$CLUSTER_IFACE" 2>/dev/null \
+                | awk '{print $4}' | cut -d/ -f1 | head -1 || true)"
+    case "$LOCAL_IP" in
+        192.168.200.12) PEER_IP=192.168.200.13; ROLE=head ;;
+        192.168.200.13) PEER_IP=192.168.200.12; ROLE=worker ;;
+        *)
+            echo "ERROR: no reconozco este nodo." >&2
+            echo "  $CLUSTER_IFACE tiene '${LOCAL_IP:-nada}'; se esperaba .12 (head) o .13 (worker)." >&2
+            echo "  Si la interfaz del cluster es otra: CLUSTER_IFACE=xxx sudo bash $0" >&2
+            echo "  Si el nodo no está en el cluster: sudo env NODE_ROLE=standalone bash $0" >&2
+            exit 1 ;;
+    esac
+    echo "==> Nodo detectado: $LOCAL_IP ($ROLE) | peer $PEER_IP vía $CLUSTER_IFACE"
+fi
 
 # ── Muestreador de forense ───────────────────────────────────
 echo "==> Instalando node-forensics"

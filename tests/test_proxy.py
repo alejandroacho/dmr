@@ -339,3 +339,40 @@ class TestServedModelName:
 
         assert await proxy._served_model_name(TEST_MODEL_A) == TEST_MODEL_A.name
         assert proxy._served_names == {}
+
+
+# ──────────────────────────────────────────────────────
+#  Completion log rates
+# ──────────────────────────────────────────────────────
+
+def test_rate_uses_tensorfold_decode_time():
+    """TensorFold reports its own prefill/decode split; a 30k-token prompt's
+    prefill must not be counted as decode time."""
+    from gateway.proxy import InferenceProxy
+
+    rate, note, kind = InferenceProxy._rate(
+        200, 60_000, {}, {"prefill_s": 50.0, "decode_s": 8.0, "cached": 0}
+    )
+    assert kind == "decode"
+    assert rate == pytest.approx(25.0)
+    assert "prefill=50.0s" in note
+
+
+def test_rate_without_backend_timing_is_labelled_end_to_end():
+    from gateway.proxy import InferenceProxy
+
+    rate, note, kind = InferenceProxy._rate(100, 10_000, {}, {})
+    assert kind == "end-to-end"
+    assert rate == pytest.approx(10.0)
+    assert note == ""
+
+
+def test_rate_uses_ttft_when_the_backend_reports_one():
+    from gateway.proxy import InferenceProxy
+
+    rate, note, kind = InferenceProxy._rate(
+        100, 6_000, {"time_to_first_token_ms": 1_000}, {}
+    )
+    assert kind == "decode"
+    assert rate == pytest.approx(20.0)
+    assert "TTFT=1000ms" in note

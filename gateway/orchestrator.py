@@ -23,6 +23,7 @@ import aiohttp
 from gateway.backends.base import OrchestrationBackend
 from gateway.config import (
     EXEC_ENGINES,
+    MEMORY_RELEASE_TIMEOUT_S,
     MODELS_PATH,
     RAY_HEAD_HOST,
     SPARK_CLUSTER_CONTAINER,
@@ -174,6 +175,12 @@ class ContainerOrchestrator:
                 await self._stop_spark_serve(model)
                 continue
 
+            if model.engine == "tensorfold":
+                # Its containers span both nodes; stop.sh removes every rank
+                # and keeps their logs. A bare remove would orphan rank 1.
+                await self._stop_tensorfold(model)
+                continue
+
             if model.engine == "ray_vllm":
                 if not ray_cleaned:
                     await self._kill_all_ray_vllm()
@@ -252,6 +259,7 @@ class ContainerOrchestrator:
                     source = {
                         "ray_vllm": "Ray cluster",
                         "spark_cluster": "Spark cluster",
+                        "tensorfold": "TensorFold",
                     }.get(model.engine, "backend")
                     logger.info(
                         "Autodetect: adopted '%s' (%s, status: %s).",
@@ -352,13 +360,39 @@ class ContainerOrchestrator:
                         preserve_models=target_model_names,
                     )
 
-                # 3. Start workloads for the target profile
-                for model_def in all_models:
-                    await self._ensure_container_running(model_def, strategy)
+                # 3. Start workloads for the target profile. A forced swap to
+                # the active profile means "it is unhealthy or its settings
+                # changed": engines that would otherwise leave a running model
+                # alone restart it. Together, so replicas on different nodes
+                # load at once instead of one after the other.
+                results = await asyncio.gather(
+                    *(
+                        self._ensure_container_running(m, strategy, restart=force)
+                        for m in all_models
+                    ),
+                    return_exceptions=True,
+                )
+                started = [
+                    m for m, r in zip(all_models, results)
+                    if not isinstance(r, BaseException)
+                ]
+                started_names = {m.name for m in started}
+                for model_def, result in zip(all_models, results):
+                    if not isinstance(result, BaseException):
+                        continue
+                    # One replica down is a degraded profile, not a failed
+                    # swap: the others serve while it is restarted later.
+                    if model_def.name not in started_names:
+                        raise result
+                    self._container_states[model_def.container_name] = ContainerState.ERROR
+                    logger.error(
+                        "Replica '%s' of '%s' failed to start; serving from the others: %s",
+                        model_def.container_name, model_def.name, result,
+                    )
 
                 # 4. Wait for all to report healthy
                 try:
-                    await self._wait_all_ready(all_models)
+                    await self._wait_all_ready(started)
                 except asyncio.TimeoutError:
                     logger.warning(
                         "Health-check timeout for profile '%s'. "
@@ -386,6 +420,35 @@ class ContainerOrchestrator:
                 return False
             finally:
                 self._swap_in_progress = False
+
+    async def restart_replica(self, model: ModelDefinition) -> bool:
+        """Restarts one replica of the active profile while the others serve.
+
+        A forced swap would restart every replica to fix one. Serialized with
+        swaps: if the profile changed or the replica recovered meanwhile,
+        there is nothing left to do.
+        """
+        async with self._swap_lock:
+            profile = self.active_vram_profile
+            members = (profile.primary_models + profile.secondary_models) if profile else []
+            if not any(m.container_name == model.container_name for m in members):
+                return False
+            if self.is_model_ready(model.container_name):
+                return True
+            logger.warning(
+                "Restarting replica '%s' of '%s'; the other replicas keep serving.",
+                model.container_name, model.name,
+            )
+            try:
+                await self._ensure_container_running(
+                    model, get_swap_strategy(), restart=True
+                )
+                await self._wait_all_ready([model])
+            except Exception as exc:
+                self._container_states[model.container_name] = ContainerState.ERROR
+                logger.error("Replica '%s' did not come back: %s", model.container_name, exc)
+                return False
+            return True
 
     async def _ensure_vram_available(
         self,
@@ -432,6 +495,7 @@ class ContainerOrchestrator:
         self,
         model: ModelDefinition,
         strategy: SwapStrategy,
+        restart: bool = False,
     ) -> None:
         """Ensures the model is running — either as a workload or
         as a vllm serve process inside the Ray cluster."""
@@ -445,6 +509,19 @@ class ContainerOrchestrator:
             )
             await self._verify_spark_cluster_ready(model)
             await self._start_spark_serve(model)
+            self._container_states[name] = ContainerState.STARTING
+            return
+
+        if model.engine == "tensorfold":
+            logger.info(
+                "Starting TensorFold model '%s' on port %d (%d node(s))...",
+                model.name, model.port, model.cluster_nodes,
+            )
+            try:
+                await self._start_tensorfold(model, restart=restart)
+            except RuntimeError:
+                self._container_states[name] = ContainerState.ERROR
+                raise
             self._container_states[name] = ContainerState.STARTING
             return
 
@@ -644,8 +721,17 @@ class ContainerOrchestrator:
         engine: str = "vllm",
     ) -> bool:
         """HTTP healthcheck for an inference backend."""
-        host = self._backend.resolve_hostname(container_name, engine)
-        url = f"http://{host}:{port}/health"
+        model = next(
+            (m for m in ALL_MODELS
+             if m.container_name == container_name and m.port == port),
+            None,
+        )
+        if model is not None and model.host:
+            host = model.host
+        else:
+            host = self._backend.resolve_hostname(container_name, engine)
+        path = model.health_path if model else "/health"
+        url = f"http://{host}:{port}{path}"
         try:
             session = await self._health_session()
             async with session.get(
@@ -880,6 +966,8 @@ class ContainerOrchestrator:
         """Stops an exec-managed model, dispatching on its engine."""
         if model.engine == "spark_cluster":
             await self._stop_spark_serve(model)
+        elif model.engine == "tensorfold":
+            await self._stop_tensorfold(model)
         else:
             await self._stop_ray_vllm(model)
 
@@ -955,9 +1043,10 @@ class ContainerOrchestrator:
             status = workload.status if workload else "not found"
             raise RuntimeError(
                 f"Cannot start '{model.name}': cluster container '{container}' is "
-                f"{status} on this node. Bring it up with "
+                f"{status} on this node. Bring it up empty with "
+                f"`~/Server/ray-cluster/ensure_vllm_cluster.sh` (or "
                 f"`cd ~/spark-vllm-docker && HF_HOME=~/hf-cache "
-                f"./run-recipe.sh deepseek-v4-flash-0731 -d`."
+                f"./launch-cluster.sh -t vllm-node-b12x -d start`)."
             )
 
         for host in SPARK_WORKER_HOSTS[:required_workers]:
@@ -1080,6 +1169,131 @@ class ContainerOrchestrator:
         logger.info(
             "Sent teardown for Spark cluster model '%s' on all ranks.", model.name
         )
+
+    # ──────────── TensorFold (external launcher) ────────────
+    #
+    # The recipe's start.sh/stop.sh own both ranks: they create one container
+    # per Spark (rank 1 on the worker, rank 0 + the API here), pick the RoCE
+    # rails and retry the known NCCL start failure. They read the host's
+    # `free`, `ss` and docker, and reach the worker with the host user's SSH
+    # setup — none of which exists in this container — so they run on the head
+    # over SSH, with the same key the Gateway uses for the workers.
+
+    async def _run_on_head(self, command: str) -> str:
+        """Runs a shell command on the head node's host over SSH."""
+        return await self._run_on_worker(RAY_HEAD_HOST, command)
+
+    async def _run_tensorfold_script(
+        self,
+        model: ModelDefinition,
+        script: str,
+        env: dict[str, str] | None = None,
+        args: tuple[str, ...] = (),
+    ) -> None:
+        """Runs one of the recipe's scripts to completion on the model's host.
+
+        That is the head unless the model names another node (a single-Spark
+        replica). Its output goes to a log next to the recipe's own; on
+        failure the tail goes to stderr, so the swap error says why (start.sh
+        names the rank that died and prints both ranks' last log lines).
+        """
+        # Unquoted: $HOME must expand on the head. Per model, so two recipes'
+        # gateway-start.log never overwrite each other.
+        log_dir = model.launcher_log_dir
+        log = f"{log_dir}/gateway-{script.removesuffix('.sh')}.log"
+        assignments = " ".join(
+            f"{key}={shlex.quote(str(val))}" for key, val in (env or {}).items()
+        )
+        argv = " ".join(shlex.quote(a) for a in args)
+        command = (
+            f"cd {shlex.quote(model.launcher_dir)} && "
+            f"mkdir -p {log_dir} && "
+            f"if ! env {assignments} ./{script} {argv} > {log} 2>&1; then "
+            f"tail -n 25 {log} >&2; exit 1; fi"
+        )
+        if model.host and model.host != RAY_HEAD_HOST:
+            await self._run_on_worker(model.host, command)
+        else:
+            await self._run_on_head(command)
+
+    async def _mem_available_gib(self, host: str) -> int:
+        """MemAvailable on a node in GiB — what `free -g` and start.sh read."""
+        try:
+            out = await self._run_on_worker(
+                host, "awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo"
+            )
+            return int(out.strip() or 0)
+        except Exception as exc:
+            logger.warning("Could not read free memory on %s: %s", host, exc)
+            return 0
+
+    async def _wait_for_free_memory(self, model: ModelDefinition) -> None:
+        """Waits until every node the model spans has `min_free_gib` free.
+
+        The outgoing model's memory is not back the moment its processes are
+        signalled. TensorFold sizes its KV pool from free memory at start, so
+        launching early does not fail — it serves a smaller window. Never
+        raises: past the timeout it logs and lets start.sh decide.
+        """
+        if model.min_free_gib <= 0:
+            return
+        if model.host:
+            hosts = [model.host]
+        else:
+            hosts = [RAY_HEAD_HOST, *SPARK_WORKER_HOSTS[: model.cluster_nodes - 1]]
+        deadline = time.time() + MEMORY_RELEASE_TIMEOUT_S
+        while True:
+            free = {h: await self._mem_available_gib(h) for h in hosts}
+            if all(gib >= model.min_free_gib for gib in free.values()):
+                logger.info(
+                    "Free memory for '%s': %s GiB (need %d).",
+                    model.name, free, model.min_free_gib,
+                )
+                return
+            if time.time() >= deadline:
+                logger.warning(
+                    "Free memory for '%s' still %s GiB after %ds (need %d); "
+                    "launching anyway — expect a smaller context window.",
+                    model.name, free, MEMORY_RELEASE_TIMEOUT_S, model.min_free_gib,
+                )
+                return
+            await asyncio.sleep(3)
+
+    async def _start_tensorfold(
+        self, model: ModelDefinition, restart: bool = False
+    ) -> None:
+        """Starts both ranks with the recipe's start.sh, waiting until it is up.
+
+        start.sh returns once the API answers and a smoke test passed, so a
+        zero exit means serving. Plainly it leaves two running ranks alone
+        (and restarts both if only one runs) — so a hung server, or one whose
+        settings changed, needs `restart`, which stops both first.
+        """
+        if not restart:
+            await self._wait_for_free_memory(model)
+        env = {"WAIT_TIMEOUT": str(SWAP_TIMEOUT_S), **model.extra_env}
+        args = ("restart",) if restart else ()
+        try:
+            await self._run_tensorfold_script(model, "start.sh", env, args)
+        except RuntimeError as exc:
+            raise RuntimeError(f"start.sh for '{model.name}' failed: {exc}") from exc
+        logger.info("TensorFold '%s' is up on :%d.", model.name, model.port)
+
+    async def _stop_tensorfold(self, model: ModelDefinition) -> None:
+        """Stops and removes both ranks with the recipe's stop.sh.
+
+        Never raises: a teardown must release whatever it can.
+
+        Gets the model's own environment, as start.sh does: stop.sh reads the
+        same settings (CONTAINER_NAME, PORT, STATE_DIR, ABLIT), so a value set
+        only in extra_env would otherwise stop the wrong ranks or memguard.
+        """
+        try:
+            await self._run_tensorfold_script(model, "stop.sh", model.extra_env)
+        except Exception as exc:
+            logger.warning("Could not stop '%s': %s", model.name, exc)
+            return
+        logger.info("Stopped TensorFold model '%s' on all ranks.", model.name)
 
     async def _start_ray_vllm(self, model: ModelDefinition) -> None:
         """Starts vllm serve inside the Ray head as a background process."""

@@ -31,6 +31,11 @@ COOL_C = float(os.environ.get("GUARD_COOL_C", "72"))
 STEPS = [int(x) for x in os.environ.get(
     "GUARD_STEPS", "3003,2400,2100,1900,1700,1500").split(",")]
 MIN_CLOCK = int(os.environ.get("GUARD_MIN_CLOCK", "210"))
+# Reloj máximo de la GPU: solo un escalón que llegue hasta aquí equivale a quitar
+# el límite. Así un GUARD_STEPS que empiece más abajo (p. ej. "2000,1900,...")
+# deja un techo base permanente, que el gobernador nunca suelta. Las dos muertes
+# de octubre llegaron justo después de que soltara el cap tras un rato en reposo.
+MAX_CLOCK = int(os.environ.get("GUARD_MAX_CLOCK", "3003"))
 
 POLL_S = float(os.environ.get("GUARD_POLL_S", "2"))
 # Subir de nuevo exige estar frío un rato: sin histéresis el gobernador
@@ -68,8 +73,8 @@ def gpu_temp():
 
 
 def apply_cap(mhz):
-    """Fija el techo de reloj. El primer escalón equivale a no limitar."""
-    if mhz >= STEPS[0]:
+    """Fija el techo de reloj. Solo MAX_CLOCK equivale a no limitar."""
+    if mhz >= MAX_CLOCK:
         cmd = ["nvidia-smi", "-rgc"]
     else:
         cmd = ["nvidia-smi", "-lgc", f"{MIN_CLOCK},{mhz}"]

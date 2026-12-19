@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Callable
 
 import anyio
 from fastapi import HTTPException, Request
@@ -19,10 +20,15 @@ class QueueFull(Exception):
 class Lease:
     queue: AdmissionQueue
     released: bool = False
+    # Run once on release: per-request bookkeeping (a replica's in-flight
+    # count) that must end exactly when the request does, streams included.
+    on_release: list[Callable[[], None]] = field(default_factory=list)
 
     def release(self) -> None:
         if not self.released:
             self.released = True
+            for callback in self.on_release:
+                callback()
             self.queue.active -= 1
             if not self.queue.active:
                 self.queue.profile = None
@@ -36,19 +42,29 @@ class AdmissionQueue:
     FIFO prevents a busy profile from starving an earlier model-switch request.
     """
 
-    def __init__(self, limit: int, max_waiting: int, timeout: float):
-        if limit < 1 or max_waiting < 0 or timeout <= 0:
+    def __init__(self, limit: int, max_waiting: int, timeout: float,
+                 limits: dict[str, int] | None = None):
+        """*limit* applies to profiles without their own entry in *limits*."""
+        limits = dict(limits or {})
+        if (limit < 1 or max_waiting < 0 or timeout <= 0
+                or any(n < 1 for n in limits.values())):
             raise ValueError("Invalid inference queue limits")
         self.limit = limit
+        self.limits = limits
         self.max_waiting = max_waiting
         self.timeout = timeout
         self.active = 0
         self.profile: str | None = None
         self._waiting: deque[tuple[str, asyncio.Future]] = deque()
 
+    def limit_for(self, profile: str | None) -> int:
+        return self.limits.get(profile, self.limit)
+
     def stats(self) -> dict:
         return {
-            "max_concurrent": self.limit,
+            # The active batch's limit; the default one when idle.
+            "max_concurrent": self.limit_for(self.profile),
+            "max_concurrent_by_profile": self.limits,
             "active": self.active,
             "queued": len(self._waiting),
             "max_queued": self.max_waiting,
@@ -62,18 +78,20 @@ class AdmissionQueue:
         return Lease(self)
 
     def _promote(self) -> None:
-        while self._waiting and self.active < self.limit:
+        while self._waiting:
             profile, future = self._waiting[0]
             if future.done():
                 self._waiting.popleft()
                 continue
+            if self.active >= self.limit_for(profile):
+                break
             if self.active and self.profile != profile:
                 break
             self._waiting.popleft()
             future.set_result(self._grant(profile))
 
     async def acquire(self, profile: str) -> Lease:
-        if (not self._waiting and self.active < self.limit
+        if (not self._waiting and self.active < self.limit_for(profile)
                 and (not self.active or self.profile == profile)):
             return self._grant(profile)
         if len(self._waiting) >= self.max_waiting:

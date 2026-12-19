@@ -14,11 +14,19 @@ set -uo pipefail
 
 LAUNCHER_DIR="${LAUNCHER_DIR:-$HOME/spark-vllm-docker}"
 # Fallback only. The recipe to relaunch is whichever model the Gateway has
-# active (see resolve_active_recipe below); these values are used when the
-# Gateway cannot be reached, e.g. at boot before it is up.
-RECIPE="${RECIPE:-deepseek-v4-flash-0731}"
-PORT="${PORT:-8020}"
+# active (see resolve_active_recipe below); these values are used when neither
+# the Gateway nor its persisted state names one, or it names a profile with no
+# recipe. Empty (the default) relaunches the containers without a model: the
+# default profile is TensorFold's, and the old DeepSeek-V4 fallback would now
+# download its deleted 156 GB of weights.
+RECIPE="${RECIPE:-}"
+PORT="${PORT:-}"
 GATEWAY_URL="${GATEWAY_URL:-http://localhost:8000}"
+# The profile the Gateway last activated, written on every swap. Read when its
+# HTTP API is down — at boot, and for the whole of a profile load, during which
+# it serves no HTTP at all.
+STATE_FILE="${STATE_FILE:-$HOME/Server/.gateway-state/gateway_state.json}"
+CLUSTER_IMAGE="${CLUSTER_IMAGE:-vllm-node-b12x}"
 WORKER="${WORKER:-192.168.200.13}"
 CONTAINER="${CONTAINER:-vllm_node}"
 HF_HOME_DIR="${HF_HOME_DIR:-$HOME/hf-cache}"
@@ -31,32 +39,67 @@ log() { echo "[ensure-vllm-cluster] $*"; }
 # active but not which recipe launched it, so the mapping lives here. A key
 # missing from this table leaves RECIPE/PORT at their defaults.
 declare -A PROFILE_RECIPES=(
-    [deepseek]="deepseek-v4-flash-0731"
     [qwen35]="qwen3.5-122b-fp8"
     [qwen38]="qwen3.8-flash-next-nvfp4-cluster"
 )
+# Same ports as gateway/config.py, for when the profile comes from STATE_FILE
+# (the Gateway's API reports the port itself).
+declare -A PROFILE_PORTS=(
+    [qwen35]=8021
+    [qwen38]=8022
+)
+# Profiles whose model runs outside vllm_node (glm53, dsv41, qwen4: TensorFold's
+# own containers). The cluster is still relaunched — a later swap back to a
+# vllm_node model needs it — but empty: a recipe's serve exec'd into it would
+# fight the loaded model for memory.
+BARE_PROFILES=" glm53 dsv41 qwen4 "
+BARE=0
 
 # Relaunching always used to bring back DeepSeek, whatever was actually
 # loaded. When this fired during a model swap it exec'd DeepSeek into the
 # container where the incoming model was still loading, and the two fought
 # over the node's memory. Ask the Gateway what it has active instead.
+
+# No profile to go by: the RECIPE/PORT override if one was given, else empty.
+fallback() {
+    if [ -n "$RECIPE" ]; then
+        log "$1 — falling back to recipe '$RECIPE' on port $PORT."
+    else
+        BARE=1
+        log "$1 — relaunching the containers without a model."
+    fi
+}
+
 resolve_active_recipe() {
-    local json key port
-    json=$(curl -sf --max-time 5 "$GATEWAY_URL/v1/profiles/active" 2>/dev/null) || {
-        log "Gateway unreachable — falling back to recipe '$RECIPE' on port $PORT."
-        return 0
-    }
-    key=$(printf '%s' "$json" | python3 -c \
-        'import json,sys; print(json.load(sys.stdin).get("key",""))' 2>/dev/null) || return 0
-    port=$(printf '%s' "$json" | python3 -c \
-        'import json,sys; m=json.load(sys.stdin).get("models") or [{}]; print(m[0].get("port",""))' \
-        2>/dev/null) || return 0
-    if [ -n "$key" ] && [ -n "${PROFILE_RECIPES[$key]:-}" ]; then
+    local json key="" port="" source="Gateway"
+    if json=$(curl -sf --max-time 5 "$GATEWAY_URL/v1/profiles/active" 2>/dev/null); then
+        key=$(printf '%s' "$json" | python3 -c \
+            'import json,sys; print(json.load(sys.stdin).get("key",""))' 2>/dev/null) || return 0
+        port=$(printf '%s' "$json" | python3 -c \
+            'import json,sys; m=json.load(sys.stdin).get("models") or [{}]; print(m[0].get("port",""))' \
+            2>/dev/null) || return 0
+    else
+        # Falling straight back to DeepSeek here relaunched it under whatever
+        # the Gateway was busy loading — every load blocks its API.
+        source="persisted state"
+        key=$(python3 -c \
+            'import json,sys; print(json.load(open(sys.argv[1])).get("active_profile",""))' \
+            "$STATE_FILE" 2>/dev/null) || key=""
+        if [ -z "$key" ]; then
+            fallback "Gateway unreachable and no persisted profile"
+            return 0
+        fi
+        port="${PROFILE_PORTS[$key]:-}"
+    fi
+    if [[ "$BARE_PROFILES" == *" $key "* ]]; then
+        BARE=1
+        log "$source: profile '$key' runs outside $CONTAINER — relaunching the containers without a model."
+    elif [ -n "$key" ] && [ -n "${PROFILE_RECIPES[$key]:-}" ]; then
         RECIPE="${PROFILE_RECIPES[$key]}"
         [ -n "$port" ] && PORT="$port"
-        log "Gateway reports profile '$key' active — relaunching recipe '$RECIPE' on port $PORT."
+        log "$source: profile '$key' active — relaunching recipe '$RECIPE' on port $PORT."
     else
-        log "Gateway profile '$key' has no recipe mapping — keeping '$RECIPE' on port $PORT."
+        fallback "$source: profile '$key' has no recipe mapping"
     fi
 }
 
@@ -107,7 +150,13 @@ ssh "${SSH_OPTS[@]}" "$WORKER" "docker stop $CONTAINER" >/dev/null 2>&1 || true
 resolve_active_recipe
 
 cd "$LAUNCHER_DIR" || { log "launcher dir '$LAUNCHER_DIR' not found."; exit 1; }
-HF_HOME="$HF_HOME_DIR" ./run-recipe.sh "$RECIPE" --port "$PORT" -d
+if [ "$BARE" = 1 ]; then
+    # Containers only (`sleep infinity`), nodes and NICs from the launcher's
+    # .env. HF_HOME sets the cache mount the Gateway's later serves read.
+    HF_HOME="$HF_HOME_DIR" ./launch-cluster.sh -t "$CLUSTER_IMAGE" -d start
+else
+    HF_HOME="$HF_HOME_DIR" ./run-recipe.sh "$RECIPE" --port "$PORT" -d
+fi
 rc=$?
 
 if [ $rc -ne 0 ]; then
@@ -118,7 +167,11 @@ fi
 # The launcher reports success even when it created nothing, so verify.
 for _ in $(seq 1 30); do
     if head_running && [ "$(worker_state)" = "running" ]; then
-        log "cluster up on both nodes. The model loads in the background (~3-5 min)."
+        if [ "$BARE" = 1 ]; then
+            log "cluster up on both nodes, empty (the Gateway starts a model in it on its next swap)."
+        else
+            log "cluster up on both nodes. The model loads in the background (~3-5 min)."
+        fi
         exit 0
     fi
     sleep 2

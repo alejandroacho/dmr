@@ -31,6 +31,44 @@ async def test_five_slots_and_fifo():
 
 
 @pytest.mark.asyncio
+async def test_each_profile_has_its_own_limit():
+    q = AdmissionQueue(1, 10, 1, limits={'qwen': 3})
+    leases = [await q.acquire('qwen') for _ in range(3)]
+    fourth = asyncio.create_task(q.acquire('qwen'))
+    await queued(q, 1)
+    assert q.stats()['max_concurrent'] == 3
+    for lease in leases:
+        lease.release()
+    (await fourth).release()
+    assert q.stats()['max_concurrent'] == 1
+    first = await q.acquire('deepseek')
+    second = asyncio.create_task(q.acquire('deepseek'))
+    await queued(q, 1)
+    first.release()
+    (await second).release()
+    assert q.active == 0
+
+
+@pytest.mark.asyncio
+async def test_a_waiter_is_admitted_under_its_own_profiles_limit():
+    """Promotion checks the waiting request's limit, not the batch's."""
+    q = AdmissionQueue(1, 10, 1, limits={'qwen': 2})
+    first = await q.acquire('deepseek')
+    waiters = [asyncio.create_task(q.acquire('qwen')) for _ in range(2)]
+    await queued(q, 2)
+    first.release()
+    leases = [await w for w in waiters]
+    assert q.active == 2
+    for lease in leases:
+        lease.release()
+
+
+def test_profile_limits_are_validated():
+    with pytest.raises(ValueError):
+        AdmissionQueue(5, 10, 1, limits={'qwen': 0})
+
+
+@pytest.mark.asyncio
 async def test_profile_change_drains_and_cannot_be_starved():
     q = AdmissionQueue(5, 10, 1)
     first = await q.acquire('qwen')

@@ -560,8 +560,13 @@ def main():
         watched = read_aer(f"{PCI_DEVICES}/{WATCHED_PORT}/aer_dev_correctable")
         row += [str(watched.get(f, "")) for f in WATCHED_AER_FIELDS]
 
-        row.append(read_text(f"/sys/class/net/{PEER_IFACE}/carrier") or "")
-        row.append(ping_peer())
+        if PEER:
+            row.append(read_text(f"/sys/class/net/{PEER_IFACE}/carrier") or "")
+            row.append(ping_peer())
+        else:
+            # Nodo fuera del cluster (el de medios): no hay peer que vigilar, pero
+            # las columnas se quedan para que la cabecera sea igual en todos.
+            row += ["", ""]
 
         writer.write(",".join(row))
 
